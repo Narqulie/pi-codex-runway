@@ -94,6 +94,23 @@ test("Claude published limit aliases are deduplicated only when they agree with 
   assert.equal(disagreement.issue, "partial");
   assert.equal(evaluateAdmission({ account: claude, modelFamily: "sonnet" }, disagreement, { protected: true, maxAgeMs: 300000 }, now).action, "hold");
 });
+test("Claude weekly_scoped model limit maps to its model family (real Fable row shape)", () => {
+  const resets_at = "2026-11-29T23:59:59.703813+00:00";
+  const body = { five_hour: { utilization: 10, resets_at }, seven_day: { utilization: 75, resets_at }, seven_day_opus: null, seven_day_sonnet: null, limits: [
+    { kind: "weekly_all", group: "weekly", percent: 75, severity: "warning", resets_at, scope: null, is_active: false },
+    { kind: "weekly_scoped", group: "weekly", percent: 85, severity: "warning", resets_at: "2026-11-29T23:59:59.703969+00:00", scope: { model: { id: null, display_name: "Fable" }, surface: null }, is_active: true },
+  ] };
+  const observation = parseClaudeUsage(body, claude, now);
+  const fable = observation.windows.find(window => window.id === "limits:1");
+  assert.deepEqual(fable?.scope, { kind: "models", families: ["fable"] });
+  assert.equal(fable?.label, "weekly Fable");
+  assert.equal(fable?.usedPct, 85);
+  assert.equal(fable?.durationSeconds, 604800);
+  assert.equal(observation.issue, undefined);
+  // A surface-limited row is not a whole-model allowance.
+  const surface = parseClaudeUsage({ ...body, limits: [{ ...body.limits[1], scope: { model: { id: null, display_name: "Fable" }, surface: "cowork" } }] }, claude, now);
+  assert.equal(surface.windows.at(-1)?.scope.kind, "unknown");
+});
 test("Claude profile permission verifies the subscription binding without retaining tokens", async () => {
   const fetchFn: typeof fetch = async (url, init) => {
     assert.equal(url, "https://api.anthropic.com/api/oauth/profile");

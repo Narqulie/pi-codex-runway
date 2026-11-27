@@ -77,7 +77,13 @@ export function parseClaudeUsage(body: unknown, account: AccountBinding, now = n
     // Published aliases are one window, but only when scope, usage and reset agree.
     if (value.scope === null && named && knownWindow(named) && value.percent === named.usedPct && timestamp(value.resets_at) === named.resetAt) return;
     const reading = value.weekly_scoped ?? { ...value, utilization: value.percent ?? value.utilization };
-    windows.push(windowReading(`limits:${index}`, `additional limit ${index}`, reading, { kind: "unknown" }, undefined, "claude-oauth-usage", now, true));
+    // A model-only scope (e.g. weekly_scoped Fable) is a model allowance; surface or mixed scopes stay unknown.
+    const model = object(object(value.scope).model), surface = object(value.scope).surface;
+    const name = typeof model.display_name === "string" ? model.display_name : typeof model.id === "string" ? model.id : undefined;
+    const family = name && surface == null ? /(sonnet|opus|haiku|fable)/i.exec(name)?.[1]?.toLowerCase() : undefined;
+    const duration = value.group === "weekly" ? 604800 : value.group === "session" ? 18000 : undefined;
+    windows.push(windowReading(`limits:${index}`, name ? `${duration === 604800 ? "weekly" : String(value.kind ?? "limit")} ${name}` : `additional limit ${index}`, reading,
+      family ? { kind: "models", families: [family] } : { kind: "unknown" }, family ? duration : undefined, "claude-oauth-usage", now, true));
   });
   // Inventory completeness is separate from row validity: an unreadable known
   // Sonnet-only row need not stop Opus when both all-model windows are present.
