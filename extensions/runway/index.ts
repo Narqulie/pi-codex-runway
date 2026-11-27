@@ -8,7 +8,7 @@ import { currentCodexAccount } from "./codex-proof";
 import type { AccountBinding } from "./quota";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { appendForecastHistory, applySnapshot, calculateForecast, emptyStore, formatDuration, resolvedConfig } from "./core";
-import { claudeProfileCredentials, ClaudeUsageSource, TelemetryError, WhamUsageSource } from "./sources";
+import { claudeProfileCredentials, ClaudeUsageSource, configureTelemetryCache, TelemetryError, WhamUsageSource } from "./sources";
 import { accountKey, formatQuotaOverview, mergeObservation, projectWeekly } from "./quota";
 import type { AccountObservation, QuotaSource } from "./quota";
 import { emptyState, forecastFor, readState, writeState } from "./storage";
@@ -399,5 +399,6 @@ export default async function runway(pi: ExtensionAPI) {
   let settings: { runway?: { claudeTelemetry?: boolean } } = {};
   try { settings = JSON.parse(await readFile(join(homedir(), ".pi", "agent", "settings.json"), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  configureTelemetryCache(join(homedir(), ".pi", "agent", "runway-telemetry-cache.json"));
   registerRunway(pi, undefined, { claudeTelemetry: settings.runway?.claudeTelemetry === true });
 }

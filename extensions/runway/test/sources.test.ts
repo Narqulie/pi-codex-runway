@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claudeProfileCredentials, ClaudeUsageSource, parseClaudeUsage, parseWhamUsage, TelemetryError, WhamUsageSource } from "../sources";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { claudeProfileCredentials, ClaudeUsageSource, configureTelemetryCache, parseClaudeUsage, parseWhamUsage, TelemetryError, WhamUsageSource } from "../sources";
 import { evaluateAdmission, projectWeekly } from "../quota";
 
 const now = new Date("2026-10-07T08:00:00Z");
@@ -131,6 +134,24 @@ test("malformed published additive inventories cannot be treated as complete all
   assert.equal(evaluateAdmission({ account: claude, modelFamily: "sonnet" }, observation, { protected: true, maxAgeMs: 600000 }, now).action, "hold");
 });
 
+test("processes share fresh telemetry and back off together after 429", async () => {
+  configureTelemetryCache(join(await mkdtemp(join(tmpdir(), "runway-cache-")), "cache.json"));
+  try {
+    let calls = 0, status = 200;
+    const body = { rate_limit: { primary_window: window(18000), secondary_window: window(604800) } };
+    const source = () => new WhamUsageSource({ credentials: async () => ({ access: "synthetic", accountId: codex.accountId }),
+      fetchFn: async () => { calls++; return status === 200 ? new Response(JSON.stringify(body)) : new Response("", { status }); } });
+    const first = await source().getObservation();
+    // A second source stands in for another Pi process reading the same file.
+    assert.equal((await source().getObservation()).observedAt, first.observedAt);
+    assert.equal(calls, 1);
+    configureTelemetryCache(join(await mkdtemp(join(tmpdir(), "runway-cache-")), "cache.json"));
+    status = 429;
+    await assert.rejects(source().getObservation(), (error: unknown) => error instanceof TelemetryError && error.issue === "throttled");
+    await assert.rejects(source().getObservation(), /backing off until/);
+    assert.equal(calls, 2);
+  } finally { configureTelemetryCache(undefined); }
+});
 test("HTTP telemetry errors are classified, never inference refusal or zero consumption", async () => {
   for (const [status, issue] of [[401, "authentication"], [403, "permission"], [429, "throttled"], [500, "network"]]) {
     await assert.rejects(new WhamUsageSource({ credentials: async () => ({ access: "synthetic", accountId: codex.accountId }), fetchFn: async () => new Response("not echoed", { status: status as number }) }).getObservation(), (error: unknown) => error instanceof TelemetryError && error.issue === issue && !error.message.includes("not echoed"));

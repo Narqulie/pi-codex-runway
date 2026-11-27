@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { WeeklyUsageSnapshot, WeeklyUsageSource } from "./types";
 import { knownWindow, projectWeekly, validateBinding } from "./quota";
 import type { AccountBinding, AccountObservation, QuotaSource, QuotaWindow, TelemetryIssue, WindowScope } from "./quota";
@@ -84,16 +85,50 @@ export function parseClaudeUsage(body: unknown, account: AccountBinding, now = n
   const partial = !complete || windows.some((window) => window.evidence === "unavailable" || window.scope.kind === "unknown");
   return { account, windows, complete, issue: partial ? "partial" : undefined, observedAt: now.toISOString(), source: "claude-oauth-usage", revision: now.toISOString() };
 }
-async function fetchUsage(url: string, headers: Record<string, string>, fetchFn: typeof fetch, signal?: AbortSignal): Promise<unknown> {
+/** Every Pi process polls the same endpoints, so responses and 429 backoff are shared
+ * through one file. Unset (tests, embedders) means every call goes to the network. */
+let telemetryCachePath: string | undefined;
+export function configureTelemetryCache(path: string | undefined) { telemetryCachePath = path; }
+const BACKOFF_BASE_MS = 2 * 60_000, BACKOFF_MAX_MS = 30 * 60_000;
+interface CacheEntry { fetchedAt?: number; body?: unknown; backoffUntil?: number; failures?: number }
+async function readCache(path: string): Promise<Record<string, CacheEntry>> {
+  try { return object(JSON.parse(await readFile(path, "utf8"))); } catch { return {}; }
+}
+async function updateCache(path: string, key: string, entry: CacheEntry) {
+  const cache = await readCache(path), now = Date.now();
+  for (const [name, value] of Object.entries(cache)) if (now - (object(value).fetchedAt ?? 0) > 86_400_000 && (object(value).backoffUntil ?? 0) < now) delete cache[name];
+  cache[key] = entry;
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${now}.${Math.random().toString(16).slice(2)}.tmp`;
+  try { await writeFile(temporary, JSON.stringify(cache), { mode: 0o600 }); await rename(temporary, path); }
+  catch { /* Sharing is an optimisation; a failed write only costs extra polls. */ }
+  finally { await unlink(temporary).catch(() => {}); }
+}
+/** Returns the body and when it was fetched; a cached body keeps its original fetch time. */
+async function fetchUsage(url: string, headers: Record<string, string>, fetchFn: typeof fetch, signal?: AbortSignal, ttlMs = 110_000): Promise<{ body: unknown; fetchedAt: Date }> {
+  const path = telemetryCachePath;
+  // Hashing the credential keeps tokens out of the file and separates accounts.
+  const key = createHash("sha256").update(JSON.stringify([url, headers])).digest("hex").slice(0, 32);
+  const now = Date.now(), cached: CacheEntry = path ? object((await readCache(path))[key]) : {};
+  const fresh = cached.body !== undefined && cached.fetchedAt !== undefined && now - cached.fetchedAt < ttlMs;
+  if (fresh) return { body: cached.body, fetchedAt: new Date(cached.fetchedAt!) };
+  if ((cached.backoffUntil ?? 0) > now) throw new TelemetryError("throttled", `Quota telemetry throttled (HTTP 429); backing off until ${new Date(cached.backoffUntil!).toLocaleTimeString()}.`);
   let response: Response;
   try { response = await fetchFn(url, { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) }); }
   catch { throw new TelemetryError("network", "Quota telemetry network request failed or was cancelled."); }
   if (!response.ok) {
     const issue = response.status === 401 ? "authentication" : response.status === 403 ? "permission" : response.status === 429 ? "throttled" : "network";
+    if (path && issue === "throttled") {
+      const failures = (cached.failures ?? 0) + 1, retryAfter = Number(response.headers.get("retry-after")) * 1000 || 0;
+      await updateCache(path, key, { ...cached, failures, backoffUntil: now + Math.max(Math.min(BACKOFF_BASE_MS * 2 ** (failures - 1), BACKOFF_MAX_MS), retryAfter) });
+    }
     throw new TelemetryError(issue, `Quota telemetry ${issue} (HTTP ${response.status}); ${issue === "permission" ? "check telemetry permission" : issue === "authentication" ? "repair authentication" : "retry later"}.`);
   }
-  try { const body = await response.json(); if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error(); return body; }
+  let body: unknown;
+  try { body = await response.json(); if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error(); }
   catch { throw new TelemetryError("malformed", "Quota telemetry returned malformed data."); }
+  if (path) await updateCache(path, key, { fetchedAt: now, body });
+  return { body, fetchedAt: new Date(now) };
 }
 export interface CodexCredentials { access?: string; accountId?: string }
 export class WhamUsageSource implements QuotaSource, WeeklyUsageSource {
@@ -106,8 +141,8 @@ export class WhamUsageSource implements QuotaSource, WeeklyUsageSource {
     if (!credentials?.access) throw new TelemetryError("authentication", "Codex access credential is unavailable.");
     if (!credentials.accountId?.trim()) throw new TelemetryError("authentication", "Codex stable account binding is unavailable; repair authentication.");
     const account = { provider: "openai-codex", accountId: credentials.accountId };
-    const body = await fetchUsage("https://chatgpt.com/backend-api/wham/usage", { Authorization: `Bearer ${credentials.access}`, "ChatGPT-Account-Id": credentials.accountId }, this.options.fetchFn ?? fetch, signal);
-    return parseWhamUsage(body, account);
+    const { body, fetchedAt } = await fetchUsage("https://chatgpt.com/backend-api/wham/usage", { Authorization: `Bearer ${credentials.access}`, "ChatGPT-Account-Id": credentials.accountId }, this.options.fetchFn ?? fetch, signal);
+    return parseWhamUsage(body, account, fetchedAt);
   }
   async getUsage(signal?: AbortSignal): Promise<WeeklyUsageSnapshot> {
     const snapshot = projectWeekly(await this.getObservation(signal));
@@ -120,8 +155,9 @@ export interface ClaudeTelemetryCredentials { accessToken: string; account: Acco
  * A quota belongs to an account in an organization, not to a bearer token. */
 export async function claudeProfileCredentials(accessToken: string | undefined, fetchFn: typeof fetch = fetch, signal?: AbortSignal): Promise<ClaudeTelemetryCredentials> {
   if (!accessToken) throw new TelemetryError("authentication", "Existing Claude OAuth credential is unavailable.");
-  const body = object(await fetchUsage("https://api.anthropic.com/api/oauth/profile",
-    { Authorization: `Bearer ${accessToken}`, Accept: "application/json", "anthropic-beta": "oauth-2025-04-20" }, fetchFn, signal));
+  // The binding of a token does not change, so the shared cache keeps it for 6 h.
+  const body = object((await fetchUsage("https://api.anthropic.com/api/oauth/profile",
+    { Authorization: `Bearer ${accessToken}`, Accept: "application/json", "anthropic-beta": "oauth-2025-04-20" }, fetchFn, signal, 6 * 3_600_000)).body);
   const accountId = object(body.account).uuid, organizationId = object(body.organization).uuid;
   if (typeof accountId !== "string" || !accountId.trim() || typeof organizationId !== "string" || !organizationId.trim()) {
     throw new TelemetryError("malformed", "Claude profile did not verify a stable account and organization binding.");
@@ -140,8 +176,8 @@ export class ClaudeUsageSource implements QuotaSource {
     validateBinding(credentials.account);
     if (credentials.verified !== true || credentials.account.provider !== "anthropic" || !credentials.accessToken) throw new TelemetryError("authentication", "Explicit verified Claude telemetry credentials/binding are required.");
     if (!credentials.scopes.includes("user:profile")) throw new TelemetryError("permission", "Claude telemetry requires user:profile permission.");
-    const body = await fetchUsage("https://api.anthropic.com/api/oauth/usage", { Authorization: `Bearer ${credentials.accessToken}`, Accept: "application/json", "anthropic-beta": "oauth-2025-04-20" }, this.options.fetchFn ?? fetch, signal);
-    return parseClaudeUsage(body, credentials.account);
+    const { body, fetchedAt } = await fetchUsage("https://api.anthropic.com/api/oauth/usage", { Authorization: `Bearer ${credentials.accessToken}`, Accept: "application/json", "anthropic-beta": "oauth-2025-04-20" }, this.options.fetchFn ?? fetch, signal);
+    return parseClaudeUsage(body, credentials.account, fetchedAt);
   }
 }
 /** Existing weekly callback compatibility; not a separate admission domain. */

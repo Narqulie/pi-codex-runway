@@ -20,5 +20,5 @@ export function claudeDispatchCredential(model: Model<Api>, options: ProviderReq
   } catch { return undefined; }
 }
 export function claudeModelFamily(model: Model<Api>): string | undefined {
-  return /(?:^|[-_])(sonnet|opus|haiku)(?:[-_]|$)/i.exec(model.id)?.[1]?.toLowerCase();
+  return /(?:^|[-_])(sonnet|opus|haiku|fable)(?:[-_]|$)/i.exec(model.id)?.[1]?.toLowerCase();
 }
