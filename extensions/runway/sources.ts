@@ -64,8 +64,11 @@ export function parseClaudeUsage(body: unknown, account: AccountBinding, now = n
   account = validateBinding(account);
   if (account.provider !== "anthropic") throw new Error("Claude telemetry requires an anthropic binding.");
   const root = object(body), windows: QuotaWindow[] = [];
+  // A null five_hour with a published limits inventory that has no session row means
+  // the plan has no 5h limit in force, not that the reading is missing.
+  const noSessionLimit = root.five_hour === null && Array.isArray(root.limits) && !root.limits.some((limit: unknown) => object(limit).kind === "session");
   for (const key of ["five_hour", "seven_day", ...Object.keys(root).filter((key) => key.startsWith("seven_day_") && key !== "seven_day_breakdown")]) {
-    if (root[key] == null && key !== "five_hour" && key !== "seven_day") continue;
+    if (root[key] == null && (key !== "five_hour" || noSessionLimit) && key !== "seven_day") continue;
     const family = key === "seven_day_sonnet" ? "sonnet" : key === "seven_day_opus" ? "opus" : undefined;
     const scope: WindowScope = key === "five_hour" || key === "seven_day" ? { kind: "all" } : family ? { kind: "models", families: [family] } : { kind: "unknown" };
     windows.push(windowReading(key, key.replaceAll("_", " "), root[key], scope, key === "five_hour" ? 18000 : 604800, "claude-oauth-usage", now, true));
@@ -87,7 +90,7 @@ export function parseClaudeUsage(body: unknown, account: AccountBinding, now = n
   });
   // Inventory completeness is separate from row validity: an unreadable known
   // Sonnet-only row need not stop Opus when both all-model windows are present.
-  const complete = root.five_hour != null && root.seven_day != null && (root.limits == null || Array.isArray(root.limits));
+  const complete = (root.five_hour != null || noSessionLimit) && root.seven_day != null && (root.limits == null || Array.isArray(root.limits));
   const partial = !complete || windows.some((window) => window.evidence === "unavailable" || window.scope.kind === "unknown");
   return { account, windows, complete, issue: partial ? "partial" : undefined, observedAt: now.toISOString(), source: "claude-oauth-usage", revision: now.toISOString() };
 }

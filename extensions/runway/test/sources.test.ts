@@ -107,6 +107,12 @@ test("Claude weekly_scoped model limit maps to its model family (real Fable row 
   assert.equal(fable?.usedPct, 85);
   assert.equal(fable?.durationSeconds, 604800);
   assert.equal(observation.issue, undefined);
+  // Observed 2026-11-27: five_hour null and no session row in limits means no 5h limit is in force.
+  const noSession = parseClaudeUsage({ ...body, five_hour: null }, claude, now);
+  assert.equal(noSession.complete, true);
+  assert.equal(noSession.issue, undefined);
+  assert.equal(noSession.windows.some(window => window.id === "five_hour"), false);
+  assert.equal(parseClaudeUsage({ ...body, five_hour: null, limits: [...body.limits, { kind: "session", group: "session", percent: 5, resets_at, scope: null }] }, claude, now).issue, "partial");
   // A surface-limited row is not a whole-model allowance.
   const surface = parseClaudeUsage({ ...body, limits: [{ ...body.limits[1], scope: { model: { id: null, display_name: "Fable" }, surface: "cowork" } }] }, claude, now);
   assert.equal(surface.windows.at(-1)?.scope.kind, "unknown");
